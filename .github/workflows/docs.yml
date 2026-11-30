@@ -1,0 +1,62 @@
+name: Update documentation
+
+on:
+  push:
+    branches: [main]
+    paths: ["**.py"]          # only run when Python code changes
+  workflow_dispatch:           # manual "regenerate everything" button
+    inputs:
+      full:
+        description: "Rebuild docs for every Python file"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write              # needed to push the updated docs back
+
+concurrency:
+  group: docs-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  docs:
+    runs-on: ubuntu-latest
+    # don't re-trigger on the bot's own docs commit
+    if: "!contains(github.event.head_commit.message, '[skip docs]')"
+    env:
+      DOCS_DIR: docs/api                                     # where the generated docs live
+      MISTRAL_API_KEY: ${{ secrets.MISTRAL_API_KEY }}       # optional: AI descriptions
+      DOCS_MODEL: mistral-small-latest                       # any Mistral model name
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0       # full history so we can diff before..after
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Mistral client (only if an API key is set)
+        if: env.MISTRAL_API_KEY != ''
+        run: pip install "mistralai>=1.0"
+
+      - name: Update docs for changed code
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.full }}" = "true" ]; then
+            python docgen/update_docs.py --all
+          else
+            python docgen/update_docs.py --base "${{ github.event.before }}" --head "${{ github.sha }}"
+          fi
+
+      - name: Commit docs
+        run: |
+          git config user.name  "docs-bot"
+          git config user.email "docs-bot@users.noreply.github.com"
+          git add "$DOCS_DIR"
+          if git diff --cached --quiet; then
+            echo "No documentation changes."
+          else
+            git commit -m "docs: auto-update for ${GITHUB_SHA::7} [skip docs]"
+            git pull --rebase origin "${GITHUB_REF_NAME}"   # in case someone pushed meanwhile
+            git push origin "HEAD:${GITHUB_REF_NAME}"
+          fi
