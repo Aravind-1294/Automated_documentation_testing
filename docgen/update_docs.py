@@ -1,3 +1,32 @@
+#!/usr/bin/env python3
+"""
+Auto-documenter: keeps Markdown docs in sync with Python code on every push.
+
+How it works
+------------
+1. Ask git which .py files changed between two commits (or scan all with --all).
+2. Parse each file with `ast` and extract every module-level function, class,
+   and method, with its signature, docstring, and a hash of its source code.
+3. Open the matching doc file (docs/<path/to/file>.md). Every documented symbol
+   lives between markers that carry the code hash:
+
+       <!-- doc:start mypkg.utils.parse_date hash=3f9a1c2e -->
+       ...
+       <!-- doc:end mypkg.utils.parse_date -->
+
+4. Compare:
+     - symbol in code, not in doc   -> NEW feature  -> section appended
+     - hash differs                 -> CHANGED code -> section replaced
+     - symbol in doc, not in code   -> REMOVED      -> section deleted
+     - hash identical               -> untouched (manual edits are kept)
+5. Write a line per change to docs/CHANGELOG.md.
+
+The pages explain WHAT the code does in plain language (no code is shown).
+With MISTRAL_API_KEY set, Mistral writes those explanations for every changed
+function and a summary per file; without it, the docstring plus the inputs and
+output in plain words are used.
+Only changed symbols are ever sent to the AI.
+"""
 from __future__ import annotations
 
 import argparse
@@ -315,7 +344,7 @@ def update_doc(path: str, symbols: list[Symbol], code: str = "") -> dict[str, li
     file_key = f"{module_name(path)}.__file__"
     old = {m["name"]: m for m in SECTION_RE.finditer(existing)}
     new = {s.name: s for s in symbols}
-    report = {"added": [], "changed": [], "removed": []}
+    report = {"added": [], "changed": [], "removed": [], "summary": ""}
 
     # Replace changed sections / delete removed ones, in place.
     def repl(m: re.Match) -> str:
@@ -353,12 +382,22 @@ def update_doc(path: str, symbols: list[Symbol], code: str = "") -> dict[str, li
         text = text[:anchor].rstrip("\n") + "\n\n" + block + text[anchor:]
 
     # File summary at the top: rewritten only when something in the file changed.
-    if symbols:
-        tree_doc = ast.get_docstring(ast.parse(code)) if code.strip() else ""
-        digest = _hash((tree_doc or "") + "".join(s.hash for s in symbols))
+    # Files without functions/classes (scripts, settings) get a page too, as long
+    # as they contain real code or a docstring (files with only imports are skipped).
+    tree = ast.parse(code) if code.strip() else None
+    tree_doc = (ast.get_docstring(tree) or "") if tree else ""
+    top_level = [
+        n for n in (tree.body if tree else [])
+        if not isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Import, ast.ImportFrom))
+        and not (isinstance(n, ast.Expr) and isinstance(getattr(n, "value", None), ast.Constant)
+                 and isinstance(n.value.value, str))  # the module docstring
+    ]
+    if symbols or top_level or tree_doc:
+        digest = _hash(tree_doc + "".join(s.hash for s in symbols) + "".join(ast.unparse(n) for n in top_level))
         current = next((m for m in SECTION_RE.finditer(text) if m["name"] == file_key), None)
         if current is None or current["hash"] != digest:
-            block = render_file_summary(file_key, digest, code, tree_doc or "")
+            report["summary"] = "new" if current is None else "updated"
+            block = render_file_summary(file_key, digest, code, tree_doc)
             if current is not None:
                 text = text[:current.start()] + block + text[current.end():]
             else:
@@ -436,7 +475,12 @@ def main() -> int:
             entries.append(f"- ✏️ **Updated** `{n}`")
         for n in rep["removed"]:
             entries.append(f"- 🗑️ **Removed** `{n}`")
-        print(f"  {path}: +{len(rep['added'])} ~{len(rep['changed'])} -{len(rep['removed'])}")
+        if rep["summary"] and not (rep["added"] or rep["changed"] or rep["removed"]):
+            # only file-level code changed (e.g. a script without functions)
+            label = "✨ **New file**" if rep["summary"] == "new" else "📄 **Updated file**"
+            entries.append(f"- {label} `{path}`")
+        note = f", file summary {rep['summary']}" if rep["summary"] else ""
+        print(f"  {path}: +{len(rep['added'])} ~{len(rep['changed'])} -{len(rep['removed'])}{note}")
 
     write_changelog(entries, head_sha)
     if DOCS_DIR.exists():
