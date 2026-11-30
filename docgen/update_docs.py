@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 from __future__ import annotations
 
 import argparse
@@ -9,7 +8,7 @@ import os
 import re
 import subprocess
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 DOCS_DIR = Path(os.environ.get("DOCS_DIR", "docs/api"))
@@ -17,7 +16,7 @@ EXCLUDE = re.compile(os.environ.get("DOCS_EXCLUDE", r"(^|/)(tests?|docs|examples
 ZERO_SHA = "0" * 40
 SKIPPED: list[str] = []  # .py files ignored because of DOCS_EXCLUDE
 
-LINE_RE = re.compile(r"(defined in `[^`]+` line )\d+")
+LINE_RE = re.compile(r"(`, line )\d+(?=\*)")
 SECTION_RE = re.compile(
     r"<!-- doc:start (?P<name>\S+) hash=(?P<hash>\w+) -->\n(?P<body>.*?)<!-- doc:end (?P=name) -->\n?",
     re.DOTALL,
@@ -68,6 +67,8 @@ class Symbol:
     source: str
     hash: str
     lineno: int
+    inputs: list[str] = field(default_factory=list)   # plain words, e.g. "country (text, default "DE")"
+    output: str = ""                                  # plain words, e.g. "a number"
 
 
 def module_name(path: str) -> str:
@@ -89,10 +90,63 @@ def _signature(node: ast.AST) -> str:
     return f"{prefix} {node.name}({ast.unparse(node.args)}){ret}"
 
 
+DOC_FORMAT = "2"  # bump when the page layout changes, so old pages get rewritten
+
+
 def _hash(source: str) -> str:
     # Normalise whitespace so pure formatting changes don't count as changes.
     norm = "\n".join(line.rstrip() for line in source.strip().splitlines() if line.strip())
-    return hashlib.sha256(norm.encode()).hexdigest()[:12]
+    return hashlib.sha256((DOC_FORMAT + norm).encode()).hexdigest()[:12]
+
+
+PLAIN_TYPES = {
+    "int": "a whole number", "float": "a number", "complex": "a number", "Decimal": "a number",
+    "str": "text", "bytes": "raw bytes", "bool": "yes/no (true or false)",
+    "list": "a list", "List": "a list", "Sequence": "a list", "Iterable": "a list",
+    "tuple": "a group of values", "Tuple": "a group of values", "set": "a set of values",
+    "dict": "a lookup table", "Dict": "a lookup table", "Mapping": "a lookup table",
+    "None": "nothing", "datetime": "a date and time", "date": "a date", "Path": "a file path",
+}
+
+
+def _plain_type(annotation: ast.AST | None) -> str:
+    """Turn a type hint into plain words: dict[str, float] -> 'a lookup table'."""
+    if annotation is None:
+        return ""
+    text = ast.unparse(annotation).strip("'\"")
+    if text.startswith("Optional["):
+        inner = _plain_type(ast.parse(text[9:-1], mode="eval").body) if text.endswith("]") else ""
+        return f"{inner} (optional)" if inner else "optional value"
+    if "|" in text:
+        parts = [p.strip() for p in text.split("|")]
+        words = [PLAIN_TYPES.get(p.split("[")[0].split(".")[-1], "") for p in parts if p != "None"]
+        words = [w for w in words if w]
+        if words:
+            return " or ".join(dict.fromkeys(words)) + (" (optional)" if "None" in parts else "")
+        return "a value"
+    return PLAIN_TYPES.get(text.split("[")[0].split(".")[-1], "a value")
+
+
+def _plain_inputs(node: ast.AST) -> tuple[list[str], str]:
+    if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        return [], ""
+    a = node.args
+    positional = a.posonlyargs + a.args
+    defaults = [None] * (len(positional) - len(a.defaults)) + list(a.defaults)
+    pairs = list(zip(positional, defaults)) + list(zip(a.kwonlyargs, a.kw_defaults))
+    inputs = []
+    for arg, default in pairs:
+        if arg.arg in ("self", "cls"):
+            continue
+        desc = _plain_type(arg.annotation)
+        if default is not None:
+            desc = f"{desc}, default {ast.unparse(default)}" if desc else f"default {ast.unparse(default)}"
+        inputs.append(f"{arg.arg} ({desc})" if desc else arg.arg)
+    if a.vararg:
+        inputs.append(f"any number of extra values ({a.vararg.arg})")
+    if a.kwarg:
+        inputs.append(f"any extra named options ({a.kwarg.arg})")
+    return inputs, _plain_type(node.returns)
 
 
 def extract_symbols(path: str, code: str) -> list[Symbol]:
@@ -113,10 +167,11 @@ def extract_symbols(path: str, code: str) -> list[Symbol]:
             own = [n for n in node.body if not isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
             deco = [ast.unparse(d) for d in node.decorator_list]
             h = _hash("\n".join([_signature(node), *deco, *(ast.unparse(n) for n in own)]))
+        inputs, output = _plain_inputs(node)
         out.append(Symbol(
             name=f"{mod}.{short}", short=short, kind=kind,
             signature=_signature(node), docstring=ast.get_docstring(node) or "",
-            source=src, hash=h, lineno=node.lineno,
+            source=src, hash=h, lineno=node.lineno, inputs=inputs, output=output,
         ))
 
     for node in tree.body:
@@ -163,11 +218,20 @@ def _merge_duplicates(symbols: list[Symbol]) -> list[Symbol]:
 # --------------------------------------------------------------------------- #
 # 3. Render a symbol as Markdown (docstring, or AI fallback)
 # --------------------------------------------------------------------------- #
-PROMPT = (
-    "Write concise Markdown documentation for this Python {kind}. "
-    "One-sentence summary, then a short 'Parameters' and 'Returns' list if "
-    "applicable. No headings, and do not repeat the source code.\n\n"
-    "```python\n{source}\n```"
+FUNCTION_PROMPT = (
+    "You write documentation that explains WHAT code does, for people who should "
+    "not have to read the code. Explain this Python {kind} `{name}` in plain English.\n"
+    "- Start with 1-3 sentences: what it does, and when or why it is used.\n"
+    "- Then, if it applies, a short **Inputs** list and an **Output** line, in plain words.\n"
+    "- Mention important rules, limits or side effects (e.g. saves to a database, raises an error).\n"
+    "- No code, no code blocks, no type annotations, no headings.\n"
+    "{hint}\n```python\n{source}\n```"
+)
+
+FILE_PROMPT = (
+    "In 2-4 sentences of plain English, explain what this Python file is responsible "
+    "for in the project and what it handles, for someone new to the team. "
+    "No code, no headings, no list of function names.\n\n```python\n{source}\n```"
 )
 
 
@@ -190,30 +254,51 @@ def _ask_mistral(prompt: str) -> str:
     return content or ""
 
 
-def ai_describe(sym: Symbol) -> str | None:
-    """Mistral-written description, or None if no key is set or the call fails."""
+def ai_explain(prompt: str, what: str) -> str | None:
+    """Mistral-written explanation, or None if no key is set or the call fails."""
     if not os.environ.get("MISTRAL_API_KEY"):
         return None
     try:
-        text = _ask_mistral(PROMPT.format(kind=sym.kind, source=sym.source[:6000])).strip()
+        text = _ask_mistral(prompt).strip()
         return text or None
     except Exception as exc:  # never fail the build because of the AI step
-        print(f"  ! AI description failed for {sym.name}: {exc}", file=sys.stderr)
+        print(f"  ! AI explanation failed for {what}: {exc}", file=sys.stderr)
         return None
+
+
+KIND_LABEL = {"function": "Function", "async function": "Function (async)", "class": "Class", "method": "Method"}
 
 
 def render(sym: Symbol, path: str) -> str:
     level = "###" if sym.kind == "method" else "##"
-    ai_text = None if sym.docstring else ai_describe(sym)
-    desc = sym.docstring or ai_text or "_No description yet._"
-    ai_note = "\n\n<sub>Description generated automatically.</sub>" if ai_text else ""
+    hint = f"The developer's own description, use it as a hint: {sym.docstring}\n" if sym.docstring else ""
+    text = ai_explain(
+        FUNCTION_PROMPT.format(kind=sym.kind, name=sym.short, hint=hint, source=sym.source[:6000]), sym.name
+    )
+    if text:
+        body = f"{text}\n\n<sub>Explanation written by AI from the code.</sub>"
+    else:  # no AI: the docstring plus inputs/output in plain words
+        body = sym.docstring or "_No explanation yet. Add a docstring, or set MISTRAL_API_KEY to have one written._"
+        if sym.inputs:
+            body += "\n\n**Takes:** " + ", ".join(sym.inputs)
+        if sym.output and sym.output != "nothing":
+            body += f"\n\n**Gives back:** {sym.output}"
     return (
         f"<!-- doc:start {sym.name} hash={sym.hash} -->\n"
         f"{level} `{sym.short}`\n\n"
-        f"*{sym.kind}* · defined in `{path}` line {sym.lineno}\n\n"
-        f"```python\n{sym.signature}\n```\n\n"
-        f"{desc}{ai_note}\n\n"
+        f"*{KIND_LABEL.get(sym.kind, sym.kind)} in `{path}`, line {sym.lineno}*\n\n"
+        f"{body}\n\n"
         f"<!-- doc:end {sym.name} -->\n"
+    )
+
+
+def render_file_summary(key: str, digest: str, code: str, docstring: str) -> str:
+    text = ai_explain(FILE_PROMPT.format(source=code[:12000]), key)
+    body = text or docstring or "_No summary yet. Add a docstring at the top of the file, or set MISTRAL_API_KEY._"
+    return (
+        f"<!-- doc:start {key} hash={digest} -->\n"
+        f"## What this file does\n\n{body}\n\n"
+        f"<!-- doc:end {key} -->\n"
     )
 
 
@@ -224,9 +309,10 @@ def doc_path_for(path: str) -> Path:
     return DOCS_DIR / Path(path).with_suffix(".md")
 
 
-def update_doc(path: str, symbols: list[Symbol]) -> dict[str, list[str]]:
+def update_doc(path: str, symbols: list[Symbol], code: str = "") -> dict[str, list[str]]:
     doc_file = doc_path_for(path)
-    existing = doc_file.read_text() if doc_file.exists() else f"# `{module_name(path)}`\n\nSource: `{path}`\n\n"
+    existing = doc_file.read_text() if doc_file.exists() else f"# `{path}`\n\n"
+    file_key = f"{module_name(path)}.__file__"
     old = {m["name"]: m for m in SECTION_RE.finditer(existing)}
     new = {s.name: s for s in symbols}
     report = {"added": [], "changed": [], "removed": []}
@@ -234,6 +320,8 @@ def update_doc(path: str, symbols: list[Symbol]) -> dict[str, list[str]]:
     # Replace changed sections / delete removed ones, in place.
     def repl(m: re.Match) -> str:
         name = m["name"]
+        if name == file_key:
+            return m.group(0)  # handled below
         if name not in new:
             report["removed"].append(name)
             return ""
@@ -256,11 +344,27 @@ def update_doc(path: str, symbols: list[Symbol]) -> dict[str, list[str]]:
         block = render(sym, path)
         spans = {m["name"]: m.end() for m in SECTION_RE.finditer(text)}
         anchor = next((spans[p.name] for p in reversed(symbols[:i]) if p.name in spans), None)
+        if anchor is None and file_key in spans:
+            anchor = spans[file_key]  # first symbol goes right after the file summary
         if anchor is None:
             first = SECTION_RE.search(text)
             anchor = first.start() if first else len(text)
             block = block + "\n"
         text = text[:anchor].rstrip("\n") + "\n\n" + block + text[anchor:]
+
+    # File summary at the top: rewritten only when something in the file changed.
+    if symbols:
+        tree_doc = ast.get_docstring(ast.parse(code)) if code.strip() else ""
+        digest = _hash((tree_doc or "") + "".join(s.hash for s in symbols))
+        current = next((m for m in SECTION_RE.finditer(text) if m["name"] == file_key), None)
+        if current is None or current["hash"] != digest:
+            block = render_file_summary(file_key, digest, code, tree_doc or "")
+            if current is not None:
+                text = text[:current.start()] + block + text[current.end():]
+            else:
+                first = SECTION_RE.search(text)
+                at = first.start() if first else len(text)
+                text = text[:at].rstrip("\n") + "\n\n" + block + "\n" + text[at:]
 
     text = re.sub(r"\n{3,}", "\n\n", text)
     if text != existing:
@@ -325,7 +429,7 @@ def main() -> int:
         except (subprocess.CalledProcessError, SyntaxError) as exc:
             print(f"  ! skipping {path}: {exc}", file=sys.stderr)
             continue
-        rep = update_doc(path, symbols)
+        rep = update_doc(path, symbols, code)
         for n in rep["added"]:
             entries.append(f"- ✨ **New** `{n}`")
         for n in rep["changed"]:
