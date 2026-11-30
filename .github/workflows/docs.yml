@@ -52,6 +52,10 @@ jobs:
         run: |
           git config user.name  "docs-bot"
           git config user.email "docs-bot@users.noreply.github.com"
+          if [ ! -d "$DOCS_DIR" ]; then
+            echo "No docs were generated (no Python code to document). Nothing to commit."
+            exit 0
+          fi
           git add "$DOCS_DIR"
           if git diff --cached --quiet; then
             echo "No documentation changes."

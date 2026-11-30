@@ -1,30 +1,4 @@
 #!/usr/bin/env python3
-"""
-Auto-documenter: keeps Markdown docs in sync with Python code on every push.
-
-How it works
-------------
-1. Ask git which .py files changed between two commits (or scan all with --all).
-2. Parse each file with `ast` and extract every module-level function, class,
-   and method, with its signature, docstring, and a hash of its source code.
-3. Open the matching doc file (docs/<path/to/file>.md). Every documented symbol
-   lives between markers that carry the code hash:
-
-       <!-- doc:start mypkg.utils.parse_date hash=3f9a1c2e -->
-       ...
-       <!-- doc:end mypkg.utils.parse_date -->
-
-4. Compare:
-     - symbol in code, not in doc   -> NEW feature  -> section appended
-     - hash differs                 -> CHANGED code -> section replaced
-     - symbol in doc, not in code   -> REMOVED      -> section deleted
-     - hash identical               -> untouched (manual edits are kept)
-5. Write a line per change to docs/CHANGELOG.md.
-
-Optional: if MISTRAL_API_KEY is set, symbols without a docstring get a short
-Mistral-written description instead of "No description".
-Only changed symbols are ever sent to the AI.
-"""
 from __future__ import annotations
 
 import argparse
@@ -41,6 +15,7 @@ from pathlib import Path
 DOCS_DIR = Path(os.environ.get("DOCS_DIR", "docs/api"))
 EXCLUDE = re.compile(os.environ.get("DOCS_EXCLUDE", r"(^|/)(tests?|docs|examples|docgen|venv)/|(^|/)\.[^/]+/|(^|/)(setup|conftest)\.py$"))
 ZERO_SHA = "0" * 40
+SKIPPED: list[str] = []  # .py files ignored because of DOCS_EXCLUDE
 
 LINE_RE = re.compile(r"(defined in `[^`]+` line )\d+")
 SECTION_RE = re.compile(
@@ -60,6 +35,7 @@ def changed_python_files(base: str | None, head: str) -> tuple[list[str], list[s
     """Return (changed_or_added, deleted) .py paths."""
     if not base or base == ZERO_SHA:
         files = [f for f in git("ls-tree", "-r", "--name-only", head).splitlines() if f.endswith(".py")]
+        SKIPPED.extend(f for f in files if EXCLUDE.search(f))
         return [f for f in files if not EXCLUDE.search(f)], []
 
     changed, deleted = [], []
@@ -74,6 +50,7 @@ def changed_python_files(base: str | None, head: str) -> tuple[list[str], list[s
                 changed.append(new)
         elif paths[0].endswith(".py"):
             (deleted if status == "D" else changed).append(paths[0])
+    SKIPPED.extend(f for f in changed + deleted if EXCLUDE.search(f))
     keep = lambda fs: [f for f in fs if not EXCLUDE.search(f)]
     return keep(changed), keep(deleted)
 
@@ -328,7 +305,11 @@ def main() -> int:
 
     head_sha = git("rev-parse", args.head).strip()
     changed, deleted = changed_python_files(None if args.all else args.base, head_sha)
-    print(f"Changed: {len(changed)} file(s), deleted: {len(deleted)} file(s)")
+    print(f"Python files to document: {len(changed)} changed, {len(deleted)} deleted")
+    for f in SKIPPED:
+        print(f"  (skipped {f}: excluded by DOCS_EXCLUDE)")
+    if not changed and not deleted:
+        print("No Python changes to document in this push.")
 
     entries: list[str] = []
     for path in deleted:
