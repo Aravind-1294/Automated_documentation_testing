@@ -1,9 +1,9 @@
 # `src/app.py`
 
-<!-- doc:start app.__file__ hash=6adaf534cbcd -->
+<!-- doc:start app.__file__ hash=85f263780af7 -->
 ## What this file does
 
-This file is a simple Python script that demonstrates basic operations and serves as a starting point for the project. It prints two greeting messages and includes two functions for adding and subtracting numbers, which could be used by other parts of the project for simple arithmetic calculations. The file is likely meant for testing or as a basic utility module.
+This file is a simple Python script that demonstrates basic arithmetic operations and prints some messages. It handles printing "Hello world" and "printed hello" to the console, and includes functions to add, subtract, and divide two numbers. The functions are straightforward and return the result of the respective arithmetic operation.
 
 <!-- doc:end app.__file__ -->
 
@@ -37,4 +37,20 @@ There are no special rules or limits—it works for any integers, positive or ne
 <sub>Explanation written by AI from the code.</sub>
 
 <!-- doc:end app.subtract -->
+
+<!-- doc:start app.divison hash=b55070a39562 -->
+## `divison`
+
+*Function in `src/app.py`, line 13*
+
+This function divides one whole number by another and returns the result as a decimal number. It is used whenever you need to calculate the exact quotient of two integers, such as splitting a total amount evenly among people.
+
+Inputs: two integers, the first number to divide (a) and the second number to divide by (b).
+Output: the result of the division as a decimal number.
+
+Important rules: the function will raise an error if the second number (b) is zero, since division by zero is not allowed.
+
+<sub>Explanation written by AI from the code.</sub>
+
+<!-- doc:end app.divison -->
 
