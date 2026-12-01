@@ -1,5 +1,9 @@
 # Documentation changelog
 
+## 2026-12-01 08:48 UTC · `793dc0c`
+
+- ✨ **New file** `src/app1.py`
+
 ## 2026-11-30 21:09 UTC · `9c24cff`
 
 - ✨ **New** `app.subtract`
